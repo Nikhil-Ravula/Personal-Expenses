@@ -53,7 +53,7 @@ async def bot_error_handler(update: object, context) -> None:
             pass
 
 
-def build_bot_application(token: str, loop=None, proxy_override=None):
+def build_bot_application(token: str, loop=None, proxy_override=None, start_scheduler: bool = True):
     from telegram.ext import (
         ApplicationBuilder,
         CommandHandler,
@@ -138,11 +138,12 @@ def build_bot_application(token: str, loop=None, proxy_override=None):
     # Register custom error handler to catch conflicts and disconnects cleanly
     application.add_error_handler(bot_error_handler)
 
-    # Start scheduler
-    try:
-        setup_scheduler(application, loop=loop)
-    except Exception as e:
-        logger.warning(f"Could not start bot scheduler: {e}")
+    # Start scheduler (only when requested, e.g. polling mode)
+    if start_scheduler:
+        try:
+            setup_scheduler(application, loop=loop)
+        except Exception as e:
+            logger.warning(f"Could not start bot scheduler: {e}")
 
     return application
 
@@ -194,21 +195,44 @@ def start_bot_background():
 
 
 _bot_app_instance = None
+_bot_app_loop = None
 
 
 async def get_or_create_bot_app():
     """
     Get or lazily initialize the shared Bot Application instance
     for processing incoming Webhook updates.
+    Rebuilds the instance if the asyncio event loop changed or was closed
+    (e.g. under WSGI / asgiref async_to_sync per-request loops).
     """
-    global _bot_app_instance
-    if _bot_app_instance is None:
+    global _bot_app_instance, _bot_app_loop
+    current_loop = asyncio.get_running_loop()
+
+    if (
+        _bot_app_instance is None
+        or _bot_app_loop is None
+        or _bot_app_loop.is_closed()
+        or _bot_app_loop is not current_loop
+    ):
         token = getattr(settings, 'TELEGRAM_BOT_TOKEN', '').strip()
         if not token or token == 'your_api' or 'your_token' in token.lower():
             logger.warning("[Telegram Webhook] Bot token not configured in .env.")
             return None
-        app = build_bot_application(token)
-        await app.initialize()
+
+        from telegram.error import NetworkError
+        app = build_bot_application(token, loop=current_loop, start_scheduler=False)
+        for attempt in range(2):
+            try:
+                await app.initialize()
+                break
+            except NetworkError as e:
+                if attempt == 0:
+                    logger.warning(f"[Telegram Webhook] Transient init error ({e}), retrying...")
+                    await asyncio.sleep(0.5)
+                else:
+                    raise
         _bot_app_instance = app
+        _bot_app_loop = current_loop
+
     return _bot_app_instance
 
