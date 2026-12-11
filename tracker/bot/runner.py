@@ -221,14 +221,15 @@ async def get_or_create_bot_app():
 
         from telegram.error import NetworkError
         app = build_bot_application(token, loop=current_loop, start_scheduler=False)
-        for attempt in range(2):
+        for attempt in range(4):
             try:
                 await app.initialize()
                 break
             except NetworkError as e:
-                if attempt == 0:
-                    logger.warning(f"[Telegram Webhook] Transient init error ({e}), retrying...")
-                    await asyncio.sleep(0.5)
+                if attempt < 3:
+                    delay = 0.5 * (attempt + 1)
+                    logger.warning(f"[Telegram Webhook] Transient init error ({e}), retrying in {delay}s...")
+                    await asyncio.sleep(delay)
                 else:
                     raise
         _bot_app_instance = app
