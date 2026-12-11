@@ -387,3 +387,171 @@ class TelegramBotPaginationTests(TestCase):
         self.assertEqual(resp_post.content, b"OK")
 
 
+class MobileApiTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='apiuser', email='api@example.com', password='Str0ngPass!987')
+        self.other_user = User.objects.create_user(username='otheruser', password='Str0ngPass!987')
+        self.food = Category.objects.filter(user=self.user, name='Food').first()
+
+    def _auth_header(self, token: str) -> dict:
+        return {'HTTP_AUTHORIZATION': f'Bearer {token}'}
+
+    def _login_and_get_token(self) -> str:
+        res = self.client.post(
+            '/api/auth/login/',
+            data={'username': 'apiuser', 'password': 'Str0ngPass!987'},
+            content_type='application/json',
+        )
+        self.assertEqual(res.status_code, 200)
+        return res.json()['token']
+
+    def test_health_and_auth_flow(self):
+        health = self.client.get('/api/health/')
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.json()['status'], 'ok')
+
+        # Unauthenticated dashboard rejected
+        unauth = self.client.get('/api/dashboard/')
+        self.assertEqual(unauth.status_code, 401)
+
+        # Register new user
+        reg = self.client.post(
+            '/api/auth/register/',
+            data={
+                'username': 'newmobile',
+                'email': 'newmobile@example.com',
+                'password': 'Str0ngPass!987',
+                'confirm_password': 'Str0ngPass!987',
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(reg.status_code, 201)
+        reg_token = reg.json()['token']
+
+        me = self.client.get('/api/auth/me/', **self._auth_header(reg_token))
+        self.assertEqual(me.status_code, 200)
+        self.assertEqual(me.json()['user']['username'], 'newmobile')
+
+        # Password change invalidates existing token
+        new_user = User.objects.get(username='newmobile')
+        new_user.set_password('NewStr0ngPass!123')
+        new_user.save()
+        me_invalid = self.client.get('/api/auth/me/', **self._auth_header(reg_token))
+        self.assertEqual(me_invalid.status_code, 401)
+
+    def test_expenses_crud_and_isolation(self):
+        token = self._login_and_get_token()
+        headers = self._auth_header(token)
+
+        # Create expense with new category on the fly
+        create_res = self.client.post(
+            '/api/expenses/',
+            data={
+                'new_category': 'gadgets',
+                'type': 'USB-C Hub',
+                'amount': '1250.50',
+                'date': date.today().isoformat(),
+            },
+            content_type='application/json',
+            **headers,
+        )
+        self.assertEqual(create_res.status_code, 201)
+        exp_id = create_res.json()['expense']['id']
+        self.assertEqual(create_res.json()['expense']['category_name'], 'Gadgets')
+
+        # Other user's expense is hidden
+        other_cat = Category.objects.filter(user=self.other_user, name='Food').first()
+        other_exp = Expense.objects.create(
+            user=self.other_user, category=other_cat, type='Secret', amount=Decimal('99.00'), date=date.today()
+        )
+
+        # List with query filter
+        list_res = self.client.get('/api/expenses/?q=usb', **headers)
+        self.assertEqual(list_res.status_code, 200)
+        self.assertEqual(list_res.json()['filtered_count'], 1)
+
+        # Cannot access other user's expense
+        other_get = self.client.get(f'/api/expenses/{other_exp.id}/', **headers)
+        self.assertEqual(other_get.status_code, 404)
+
+        # Update own expense
+        upd_res = self.client.put(
+            f'/api/expenses/{exp_id}/',
+            data={'category_id': self.food.id, 'type': 'Dinner', 'amount': '500.00', 'date': date.today().isoformat()},
+            content_type='application/json',
+            **headers,
+        )
+        self.assertEqual(upd_res.status_code, 200)
+        self.assertEqual(upd_res.json()['expense']['type'], 'Dinner')
+
+        # Delete own expense
+        del_res = self.client.delete(f'/api/expenses/{exp_id}/', **headers)
+        self.assertEqual(del_res.status_code, 200)
+        self.assertFalse(Expense.objects.filter(pk=exp_id).exists())
+
+    def test_categories_budget_rollover_and_pdf(self):
+        from django.utils import timezone
+        from tracker.services.analytics_service import get_previous_month_year
+
+        token = self._login_and_get_token()
+        headers = self._auth_header(token)
+        now = timezone.localdate()
+        prev_m, prev_y = get_previous_month_year(now)
+
+        # Create & delete empty category
+        c_res = self.client.post('/api/categories/', data={'name': 'Books'}, content_type='application/json', **headers)
+        self.assertEqual(c_res.status_code, 201)
+        books_id = c_res.json()['category']['id']
+
+        cats_list = self.client.get('/api/categories/?all=true', **headers)
+        self.assertEqual(cats_list.status_code, 200)
+        self.assertTrue(any(c['name'] == 'Books' and c['can_delete'] for c in cats_list.json()['categories']))
+
+        del_cat = self.client.delete(f'/api/categories/{books_id}/', **headers)
+        self.assertEqual(del_cat.status_code, 200)
+
+        # Budget set + previous month rollover
+        Budget.objects.create(user=self.user, month=prev_m, year=prev_y, amount=Decimal('3000.00'))
+        Expense.objects.create(user=self.user, category=self.food, type='LastMonth', amount=Decimal('1000.00'), date=date(prev_y, prev_m, 10))
+        Expense.objects.create(user=self.user, category=self.food, type='ThisMonth', amount=Decimal('200.00'), date=now)
+
+        set_res = self.client.post(
+            '/api/budget/',
+            data={'action': 'set', 'amount': '5000'},
+            content_type='application/json',
+            **headers,
+        )
+        self.assertEqual(set_res.status_code, 200)
+        self.assertEqual(set_res.json()['budget']['budget_amount'], 5000.0)
+
+        roll_res = self.client.post(
+            '/api/budget/',
+            data={'action': 'rollover'},
+            content_type='application/json',
+            **headers,
+        )
+        self.assertEqual(roll_res.status_code, 200)
+        self.assertEqual(roll_res.json()['rolled_over_amount'], 2000.0)
+        self.assertEqual(roll_res.json()['budget']['budget_amount'], 7000.0)
+
+        # Dashboard & PDF
+        dash_res = self.client.get('/api/dashboard/', **headers)
+        self.assertEqual(dash_res.status_code, 200)
+        self.assertEqual(dash_res.json()['budget']['budget_amount'], 7000.0)
+
+        pdf_res = self.client.get('/api/export/pdf/?all=true', **headers)
+        self.assertEqual(pdf_res.status_code, 200)
+        self.assertEqual(pdf_res['Content-Type'], 'application/pdf')
+        self.assertTrue(pdf_res.content.startswith(b'%PDF'))
+
+        # Telegram link code
+        tg_res = self.client.post(
+            '/api/telegram-link/',
+            data={'action': 'generate'},
+            content_type='application/json',
+            **headers,
+        )
+        self.assertEqual(tg_res.status_code, 200)
+        self.assertEqual(len(tg_res.json()['telegram_link']['link_code']), 6)
+
+

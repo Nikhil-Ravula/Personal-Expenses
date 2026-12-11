@@ -18,87 +18,34 @@ logger = logging.getLogger(__name__)
 
 from .models import Expense, Category, Budget, TelegramLink
 from .forms import ExpenseForm, RegisterForm
-from .services.filter_parser import parse_filter_args, apply_expense_filters
-from .services.budget_service import get_budget_status, check_budget_thresholds_after_expense
+from .services.analytics_service import get_dashboard_analytics, filter_and_sort_expenses
+from .services.budget_service import check_budget_thresholds_after_expense
 from .services.pdf_generator import generate_expense_pdf
 
 
 @login_required
 def dashboard_view(request):
-    user = request.user
-    today = timezone.localdate()
-    month = today.month
-    year = today.year
-
-    # 1. Budget & Spending Status
-    status = get_budget_status(user, month=month, year=year)
-
-    # 2. Category distribution (Current Month)
-    category_qs = (
-        Expense.objects.filter(user=user, date__year=year, date__month=month)
-        .values('category__name')
-        .annotate(total=Sum('amount'))
-        .order_by('-total')
-    )
-    cat_labels = [c['category__name'] for c in category_qs]
-    cat_data = [float(c['total']) for c in category_qs]
-    top_category = category_qs[0]['category__name'] if category_qs else "None"
-
-    # 3. Last 6 Months Spending Trend
-    trend_labels = []
-    trend_data = []
-    for i in range(5, -1, -1):
-        # Calculate month i months ago
-        first_day_current = date(year, month, 1)
-        # Approximate previous month offset
-        month_offset = month - i
-        y = year
-        m = month_offset
-        while m <= 0:
-            m += 12
-            y -= 1
-
-        month_name = date(y, m, 1).strftime("%b '%y")
-        trend_labels.append(month_name)
-
-        month_sum = (
-            Expense.objects.filter(user=user, date__year=y, date__month=m)
-            .aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
-        )
-        trend_data.append(float(month_sum))
-
-    # 4. Recent Expenses
-    recent_expenses = (
-        Expense.objects.filter(user=user)
-        .select_related('category')
-        .order_by('-date', '-created_at')[:6]
-    )
-
-    # 5. Total Transactions this Month
-    transaction_count = Expense.objects.filter(user=user, date__year=year, date__month=month).count()
-
-    # 6. Real-World Financial Velocity & Safe Daily Spend Metrics
-    import calendar
-    _, days_in_month = calendar.monthrange(year, month)
-    days_left = max(days_in_month - today.day + 1, 1)
-    daily_avg_spent = round(status['total_spent'] / max(today.day, 1), 2)
-    daily_safe_spend = round(status['remaining'] / days_left, 2) if status['has_budget'] and status['remaining'] > 0 else Decimal('0.00')
+    analytics = get_dashboard_analytics(request.user)
+    cat_labels = [c['category__name'] for c in analytics['category_rows']]
+    cat_data = [float(c['total']) for c in analytics['category_rows']]
+    trend_labels = [t['label'] for t in analytics['trend']]
+    trend_data = [t['total'] for t in analytics['trend']]
 
     context = {
-        'status': status,
+        'status': analytics['status'],
         'cat_labels_json': json.dumps(cat_labels),
         'cat_data_json': json.dumps(cat_data),
         'trend_labels_json': json.dumps(trend_labels),
         'trend_data_json': json.dumps(trend_data),
-        'top_category': top_category,
-        'recent_expenses': recent_expenses,
-        'transaction_count': transaction_count,
-        'current_month_name': today.strftime("%B %Y"),
-        'days_in_month': days_in_month,
-        'day_of_month': today.day,
-        'days_left': days_left,
-        'daily_avg_spent': daily_avg_spent,
-        'daily_safe_spend': daily_safe_spend,
+        'top_category': analytics['top_category'],
+        'recent_expenses': analytics['recent_expenses'],
+        'transaction_count': analytics['transaction_count'],
+        'current_month_name': analytics['current_month_name'],
+        'days_in_month': analytics['days_in_month'],
+        'day_of_month': analytics['day_of_month'],
+        'days_left': analytics['days_left'],
+        'daily_avg_spent': analytics['daily_avg_spent'],
+        'daily_safe_spend': analytics['daily_safe_spend'],
     }
     return render(request, 'tracker/dashboard.html', context)
 
@@ -110,26 +57,13 @@ def expenses_list_view(request):
     category_id = request.GET.get('category')
     sort_by = request.GET.get('sort', '-date')
 
-    qs = Expense.objects.filter(user=user).select_related('category')
-
-    filter_label = "All Expenses"
-    if query:
-        filter_dict = parse_filter_args(query, user=user, default_to_current_month=False)
-        qs = apply_expense_filters(qs, filter_dict)
-        filter_label = filter_dict.get('label', query)
-
-    if category_id:
-        qs = qs.filter(category_id=category_id)
-        cat = Category.objects.filter(id=category_id, user=user).first()
-        if cat:
-            filter_label += f" • {cat.name}"
-
-    # Sorting
-    valid_sorts = ['date', '-date', 'amount', '-amount', 'type', '-type', 'category__name', '-category__name']
-    if sort_by in valid_sorts:
-        qs = qs.order_by(sort_by, '-created_at')
-    else:
-        qs = qs.order_by('-date', '-created_at')
+    qs, filter_label = filter_and_sort_expenses(
+        user=user,
+        query=query,
+        category_id=category_id,
+        sort_by=sort_by,
+        default_to_current_month=False,
+    )
 
     # Total of filtered results
     filtered_total = qs.aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
@@ -251,21 +185,13 @@ def export_pdf_view(request):
     query = request.GET.get('q', '').strip()
     category_id = request.GET.get('category')
 
-    qs = Expense.objects.filter(user=user).select_related('category')
-    filter_label = "All Expenses"
-
-    if query:
-        filter_dict = parse_filter_args(query, user=user, default_to_current_month=False)
-        qs = apply_expense_filters(qs, filter_dict)
-        filter_label = filter_dict.get('label', query)
-
-    if category_id:
-        qs = qs.filter(category_id=category_id)
-        cat = Category.objects.filter(id=category_id, user=user).first()
-        if cat:
-            filter_label += f" • {cat.name}"
-
-    qs = qs.order_by('-date', '-created_at')
+    qs, filter_label = filter_and_sort_expenses(
+        user=user,
+        query=query,
+        category_id=category_id,
+        sort_by='-date',
+        default_to_current_month=False,
+    )
 
     pdf_bytes, filename = generate_expense_pdf(
         expenses_qs=qs,
